@@ -1,50 +1,467 @@
-name: Build APK
+name: Latest File APK Builder
 
 on:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - '.github/**'
+      - 'README.md'
+      - 'LICENSE'
+      - '.gitignore'
   workflow_dispatch:
+    inputs:
+      target_file:
+        description: 'Optional exact file path to build (leave empty for latest modified file)'
+        required: false
+        default: ''
+      app_name:
+        description: 'App name (used when building standalone HTML or web projects)'
+        required: false
+        default: 'LatestApp'
+      package_id:
+        description: 'Android package ID (used when building HTML or web projects)'
+        required: false
+        default: 'com.latest.app'
+      version_code:
+        description: 'Version code (integer)'
+        required: false
+        default: '1'
+      version_name:
+        description: 'Version name'
+        required: false
+        default: '1.0.0'
+
+permissions:
+  contents: read
+  actions: write
 
 jobs:
-  build:
+  build-apk:
     runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    timeout-minutes: 30
 
-      - name: Find and unzip latest project ZIP
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Locate latest uploaded or modified buildable file
+        id: latest_file
         run: |
-          ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "No ZIP file found in repository root."
+          set -euo pipefail
+
+          REQUESTED="${{ inputs.target_file }}"
+
+          if [ -n "$REQUESTED" ]; then
+            if [ ! -f "$REQUESTED" ]; then
+              echo "::error::Requested file '$REQUESTED' does not exist in repository."
+              exit 1
+            fi
+            LATEST_FILE="$REQUESTED"
+            echo "Using manually specified file: $LATEST_FILE"
+          else
+            LATEST_FILE=$(
+              git ls-files -z | while IFS= read -r -d '' file; do
+                case "$file" in
+                  .github/*|README.md|LICENSE|.gitignore)
+                    continue
+                    ;;
+                esac
+                [ -f "$file" ] || continue
+                ts=$(git log -1 --format=%ct -- "$file" 2>/dev/null || echo 0)
+                printf "%s\t%s\n" "$ts" "$file"
+              done | sort -rn | head -n 1 | cut -f2-
+            )
+          fi
+
+          if [ -z "${LATEST_FILE:-}" ] || [ ! -f "$LATEST_FILE" ]; then
+            echo "::error::No buildable project file found in repository."
             exit 1
           fi
-          echo "Building from: $ZIP_FILE"
-          rm -rf extracted_project
-          mkdir -p extracted_project
-          unzip -oq "$ZIP_FILE" -d extracted_project
+
+          EXT="${LATEST_FILE##*.}"
+          EXT_LOWER=$(printf "%s" "$EXT" | tr '[:upper:]' '[:lower:]')
+          BASENAME=$(basename "$LATEST_FILE")
+          SAFE_SLUG=$(printf "%s" "${BASENAME%.*}" | tr -cs '[:alnum:]_-' '_' | sed 's/^_//;s/_$//')
+          [ -n "$SAFE_SLUG" ] || SAFE_SLUG="LatestBuild"
+
+          echo "=========================================="
+          echo "Latest detected file : $LATEST_FILE"
+          echo "Extension            : .$EXT_LOWER"
+          echo "Safe slug            : $SAFE_SLUG"
+          echo "=========================================="
+
+          {
+            echo "file_path=$LATEST_FILE"
+            echo "file_ext=$EXT_LOWER"
+            echo "safe_slug=$SAFE_SLUG"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare workspace (unpack ZIP, stage HTML, or copy project tree)
+        id: workspace
+        run: |
+          set -euo pipefail
+
+          rm -rf build_stage android_project
+          mkdir -p build_stage android_project
+
+          SRC_FILE="${{ steps.latest_file.outputs.file_path }}"
+          EXT="${{ steps.latest_file.outputs.file_ext }}"
+
+          if [ "$EXT" = "zip" ] || [ "$EXT" = "uapp" ] || [ "$EXT" = "xapk" ]; then
+            echo "Unpacking archive: $SRC_FILE"
+            unzip -oq "$SRC_FILE" -d build_stage
+          elif [ "$EXT" = "html" ] || [ "$EXT" = "htm" ]; then
+            echo "Staging standalone HTML file as index.html: $SRC_FILE"
+            cp "$SRC_FILE" "build_stage/index.html"
+          else
+            echo "Staging non-archive file ($SRC_FILE) into build_stage..."
+            cp -r "$SRC_FILE" "build_stage/"
+          fi
+
+          echo "Contents inside build_stage (up to 3 levels):"
+          find build_stage -maxdepth 3 -not -path '*/.*' | sort
+
+      - name: Detect build mode (Native Android vs Web/HTML vs General Bundle)
+        id: detect_mode
+        run: |
+          set -euo pipefail
+
+          SETTINGS_FILE=$(find build_stage -maxdepth 7 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1 || true)
+          if [ -n "${SETTINGS_FILE:-}" ]; then
+            PROJ_ROOT=$(dirname "$SETTINGS_FILE")
+            echo "mode=android_gradle" >> "$GITHUB_OUTPUT"
+            echo "gradle_root=$PROJ_ROOT" >> "$GITHUB_OUTPUT"
+            echo "Detected Native Android Gradle project at: $PROJ_ROOT"
+            exit 0
+          fi
+
+          MANIFEST_FILE=$(find build_stage -maxdepth 7 -name "AndroidManifest.xml" | head -n 1 || true)
+          if [ -n "${MANIFEST_FILE:-}" ]; then
+            echo "mode=android_manifest" >> "$GITHUB_OUTPUT"
+            echo "manifest_path=$MANIFEST_FILE" >> "$GITHUB_OUTPUT"
+            echo "Detected Android manifest structure at: $MANIFEST_FILE"
+            exit 0
+          fi
+
+          HTML_ENTRY=$(find build_stage -maxdepth 6 -iname "index.html" | head -n 1 || true)
+          if [ -z "${HTML_ENTRY:-}" ]; then
+            HTML_ENTRY=$(find build_stage -maxdepth 6 \( -iname "*.html" -o -iname "*.htm" \) | head -n 1 || true)
+          fi
+
+          if [ -n "${HTML_ENTRY:-}" ]; then
+            echo "mode=web_html" >> "$GITHUB_OUTPUT"
+            echo "html_entry=$HTML_ENTRY" >> "$GITHUB_OUTPUT"
+            echo "Detected Web/HTML project with entry: $HTML_ENTRY"
+            exit 0
+          fi
+
+          echo "mode=generic_assets" >> "$GITHUB_OUTPUT"
+          echo "Detected generic files — will bundle into an Android viewer/asset APK."
+
+      - name: Assemble Android project (Native or Auto-Wrapped Web/Asset App)
+        id: assemble_project
+        run: |
+          set -euo pipefail
+
+          MODE="${{ steps.detect_mode.outputs.mode }}"
+          RAW_APP_NAME="${{ inputs.app_name }}"
+          SAFE_SLUG="${{ steps.latest_file.outputs.safe_slug }}"
+          PKG_ID="${{ inputs.package_id }}"
+          VER_CODE="${{ inputs.version_code }}"
+          VER_NAME="${{ inputs.version_name }}"
+
+          CLEAN_PKG=$(printf "%s" "$PKG_ID" | tr -cs '[:alnum:]._' '_' | sed 's/^\.*//;s/\.*$//')
+          case "$CLEAN_PKG" in
+            *.*) ;;
+            *) CLEAN_PKG="com.latest.${CLEAN_PKG:-app}" ;;
+          esac
+          PKG_PATH="${CLEAN_PKG//.//}"
+
+          if [ "$RAW_APP_NAME" = "LatestApp" ] && [ -n "$SAFE_SLUG" ]; then
+            APP_LABEL="$SAFE_SLUG"
+          else
+            APP_LABEL="$RAW_APP_NAME"
+          fi
+
+          if [ "$MODE" = "android_gradle" ]; then
+            GRADLE_ROOT="${{ steps.detect_mode.outputs.gradle_root }}"
+            rm -rf android_project
+            cp -r "$GRADLE_ROOT" android_project
+            echo "build_dir=android_project" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mkdir -p "android_project/app/src/main/assets"
+          mkdir -p "android_project/app/src/main/java/${PKG_PATH}"
+          mkdir -p "android_project/app/src/main/res/values"
+
+          START_URL="file:///android_asset/index.html"
+
+          if [ "$MODE" = "web_html" ]; then
+            HTML_ENTRY="${{ steps.detect_mode.outputs.html_entry }}"
+            WEB_DIR=$(dirname "$HTML_ENTRY")
+            cp -r "$WEB_DIR"/. "android_project/app/src/main/assets/" 2>/dev/null || true
+            if [ ! -f "android_project/app/src/main/assets/index.html" ]; then
+              cp "$HTML_ENTRY" "android_project/app/src/main/assets/index.html"
+            fi
+          elif [ "$MODE" = "generic_assets" ]; then
+            cp -r build_stage/. "android_project/app/src/main/assets/" 2>/dev/null || true
+            {
+              echo "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+              echo "<title>${APP_LABEL}</title>"
+              echo "<style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;padding:20px;margin:0}"
+              echo "h1{font-size:20px;margin-bottom:8px}p{color:#94a3b8;font-size:13px}"
+              echo "ul{list-style:none;padding:0}li{background:#1e293b;margin:8px 0;padding:10px 12px;border-radius:8px;word-break:break-all;font-size:13px}</style></head><body>"
+              echo "<h1>${APP_LABEL}</h1><p>Bundled project files (v${VER_NAME}):</p><ul>"
+              find "android_project/app/src/main/assets" -type f ! -name "index.html" | sort | while read -r asset_file; do
+                rel_name="${asset_file#android_project/app/src/main/assets/}"
+                echo "<li>${rel_name}</li>"
+              done
+              echo "</ul></body></html>"
+            } > "android_project/app/src/main/assets/index.html"
+          elif [ "$MODE" = "android_manifest" ]; then
+            MANIFEST_SRC="${{ steps.detect_mode.outputs.manifest_path }}"
+            SRC_ROOT=$(dirname "$(dirname "$(dirname "$MANIFEST_SRC")")")
+            if [ -d "$SRC_ROOT/src" ] || [ -d "$SRC_ROOT/res" ]; then
+              rm -rf android_project
+              mkdir -p android_project/app/src/main
+              cp "$MANIFEST_SRC" "android_project/app/src/main/AndroidManifest.xml"
+              [ -d "$SRC_ROOT/res" ] && cp -r "$SRC_ROOT/res" "android_project/app/src/main/"
+              [ -d "$SRC_ROOT/src" ] && find "$SRC_ROOT/src" -name "*.java" -exec cp {} "android_project/app/src/main/java/${PKG_PATH}/" \;
+            fi
+          fi
+
+          if [ ! -f "android_project/settings.gradle" ] && [ ! -f "android_project/settings.gradle.kts" ]; then
+            cat <<EOF > "android_project/settings.gradle"
+rootProject.name = "${SAFE_SLUG}"
+include ':app'
+EOF
+          fi
+
+          if [ ! -f "android_project/build.gradle" ]; then
+            cat <<EOF > "android_project/build.gradle"
+buildscript {
+  repositories {
+    google()
+    mavenCentral()
+  }
+  dependencies {
+    classpath 'com.android.tools.build:gradle:8.2.2'
+  }
+}
+
+allprojects {
+  repositories {
+    google()
+    mavenCentral()
+  }
+}
+EOF
+          fi
+
+          if [ ! -f "android_project/gradle.properties" ]; then
+            cat <<EOF > "android_project/gradle.properties"
+org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+EOF
+          fi
+
+          if [ ! -f "android_project/app/build.gradle" ]; then
+            cat <<EOF > "android_project/app/build.gradle"
+plugins {
+  id 'com.android.application'
+}
+
+android {
+  namespace '${CLEAN_PKG}'
+  compileSdk 34
+
+  defaultConfig {
+    applicationId "${CLEAN_PKG}"
+    minSdk 21
+    targetSdk 34
+    versionCode ${VER_CODE}
+    versionName "${VER_NAME}"
+  }
+
+  buildTypes {
+    release {
+      minifyEnabled false
+      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+    }
+    debug {
+      minifyEnabled false
+    }
+  }
+
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+}
+
+dependencies {
+  implementation 'androidx.appcompat:appcompat:1.6.1'
+}
+EOF
+            touch "android_project/app/proguard-rules.pro"
+          fi
+
+          if [ ! -f "android_project/app/src/main/res/values/strings.xml" ]; then
+            SAFE_XML_LABEL=$(printf "%s" "$APP_LABEL" | sed "s/&/\&amp;/g; s/'/\&apos;/g; s/</\&lt;/g; s/>/\&gt;/g")
+            cat <<EOF > "android_project/app/src/main/res/values/strings.xml"
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="app_name">${SAFE_XML_LABEL}</string>
+</resources>
+EOF
+          fi
+
+          if [ ! -f "android_project/app/src/main/AndroidManifest.xml" ]; then
+            cat <<EOF > "android_project/app/src/main/AndroidManifest.xml"
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET" />
+  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+  <application
+      android:label="@string/app_name"
+      android:usesCleartextTraffic="true"
+      android:allowBackup="true"
+      android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+
+    <activity
+        android:name=".MainActivity"
+        android:exported="true"
+        android:configChanges="orientation|screenSize|keyboardHidden">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+EOF
+          fi
+
+          if [ ! -f "android_project/app/src/main/java/${PKG_PATH}/MainActivity.java" ]; then
+            cat <<EOF > "android_project/app/src/main/java/${PKG_PATH}/MainActivity.java"
+package ${CLEAN_PKG};
+
+import android.annotation.SuppressLint;
+import android.os.Bundle;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import androidx.appcompat.app.AppCompatActivity;
+
+public class MainActivity extends AppCompatActivity {
+  private WebView webView;
+
+  @SuppressLint("SetJavaScriptEnabled")
+  @Override
+  protected void onCreate(Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+
+    webView = new WebView(this);
+    setContentView(webView);
+
+    WebSettings settings = webView.getSettings();
+    settings.setJavaScriptEnabled(true);
+    settings.setDomStorageEnabled(true);
+    settings.setDatabaseEnabled(true);
+    settings.setAllowFileAccess(true);
+    settings.setAllowContentAccess(true);
+    settings.setLoadWithOverviewMode(true);
+    settings.setUseWideViewPort(true);
+    settings.setMediaPlaybackRequiresUserGesture(false);
+
+    webView.setWebViewClient(new WebViewClient());
+    webView.setWebChromeClient(new WebChromeClient());
+    webView.loadUrl("${START_URL}");
+  }
+
+  @Override
+  public void onBackPressed() {
+    if (webView != null && webView.canGoBack()) {
+      webView.goBack();
+    } else {
+      super.onBackPressed();
+    }
+  }
+}
+EOF
+          fi
+
+          echo "build_dir=android_project" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: 'gradle'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
 
-      - name: Build debug APK
+      - name: Configure SDK path and compile APK
+        id: compile
         run: |
-          GRADLE_DIR=$(find extracted_project -maxdepth 3 -name "settings.gradle" -o -name "settings.gradle.kts" | head -n 1 | xargs dirname)
-          echo "Found Gradle project at: $GRADLE_DIR"
-          cd "$GRADLE_DIR"
-          gradle assembleDebug --no-daemon
+          set -euo pipefail
 
-      - name: Upload APK artifact
+          PROJ_DIR="${{ steps.assemble_project.outputs.build_dir }}"
+          cd "$PROJ_DIR"
+
+          if [ -n "${ANDROID_HOME:-}" ]; then
+            printf "sdk.dir=%s\n" "$ANDROID_HOME" > local.properties
+          elif [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+            printf "sdk.dir=%s\n" "$ANDROID_SDK_ROOT" > local.properties
+          fi
+
+          if [ -f "./gradlew" ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+          fi
+
+          mkdir -p ../dist_apks
+          SAFE_SLUG="${{ steps.latest_file.outputs.safe_slug }}"
+          FOUND_COUNT=0
+
+          while IFS= read -r -d '' apk_path; do
+            FOUND_COUNT=$((FOUND_COUNT + 1))
+            cp "$apk_path" "../dist_apks/${SAFE_SLUG}-debug-${FOUND_COUNT}.apk"
+            echo "Collected APK: ../dist_apks/${SAFE_SLUG}-debug-${FOUND_COUNT}.apk"
+          done < <(find . -path "*/build/outputs/apk/debug/*.apk" -print0)
+
+          if [ "$FOUND_COUNT" -eq 0 ]; then
+            echo "::error::Gradle build finished without producing any debug APK."
+            exit 1
+          fi
+
+      - name: Upload compiled APK artifact
         uses: actions/upload-artifact@v4
+        if: success()
         with:
-          name: Works7-APK
-          path: extracted_project/**/app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ steps.latest_file.outputs.safe_slug }}-apk
+          path: dist_apks/*.apk
+          if-no-files-found: error
+
+      - name: Print build summary
+        if: success()
+        run: |
+          echo "=========================================="
+          echo "Build succeeded!"
+          echo "Source file : ${{ steps.latest_file.outputs.file_path }}"
+          echo "Mode        : ${{ steps.detect_mode.outputs.mode }}"
+          echo "Artifact    : ${{ steps.latest_file.outputs.safe_slug }}-apk"
+          echo "=========================================="
           
